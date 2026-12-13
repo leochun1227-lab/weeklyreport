@@ -120,6 +120,9 @@
 const CFG = window.MONITOR_CONFIG;
 let status = null, agent = null, run = null, pendingCmd = null, refreshTimer = null;
 let autoChecked = false;                 // the page checks once by itself when it is opened
+const AUTO_CHECK_MS = 5 * 60e3;           // while the page is open, re-check every 5 minutes
+let lastCheckAt = 0;                     // when this page last asked for a check (auto or button)
+let myMode = null;                       // the Weekly/Monthly choice made on THIS page ({mode, month})
 let pdfMeta = null, justGenerated = false;
 const openPick = {};                     // which "Pick email" lists are open
 
@@ -141,16 +144,16 @@ function norm(s){
 }
 
 // ---------- commands ----------
-async function sendCmd(cmd){
-  if(!agentOnline()){ toast("The report PC is offline"); return; }
+async function sendCmd(cmd, quiet=false){        // quiet: the 5-minute auto re-check shows no toasts
+  if(!agentOnline()){ if(!quiet) toast("The report PC is offline"); return; }
   const id = Date.now().toString(36) + Math.random().toString(36).slice(2,7);
   try{ await fbPut("command", {...cmd, id, at_ms: Date.now()}); }
-  catch(e){ toast("Couldn't send: " + e.message); return; }
-  pendingCmd = {id, at: Date.now()};
-  toast("Sent to the report PC…");
+  catch(e){ if(!quiet) toast("Couldn't send: " + e.message); return; }
+  pendingCmd = {id, at: Date.now(), quiet};
+  if(!quiet) toast("Sent to the report PC…");
   setTimeout(refresh, 1500);
 }
-function recheck(){ sendCmd({type:"check"}); }
+function recheck(){ lastCheckAt = Date.now(); sendCmd({type:"check"}); }
 function generate(force){
   if(force && !confirm("Some data is missing — the PDF will be missing pages. Continue?")) return;
   justGenerated = true;
@@ -158,7 +161,9 @@ function generate(force){
 }
 function switchMode(mode){
   const month = $("monthPick").value || (status && status.default_month) || null;
+  myMode = {mode, month: mode === "monthly" ? month : null};
   if(status && status.mode === mode && (mode === "weekly" || status.month === month)) return;
+  lastCheckAt = Date.now();            // switching runs a check on the report PC
   sendCmd({type:"mode", mode, month});
 }
 function togglePick(kind){ openPick[kind] = !openPick[kind]; render(); }
@@ -384,13 +389,19 @@ async function refresh(){
   try{
     const [a, s, r, ack, meta] = await Promise.all([fbGet("agent"), fbGet("status"), fbGet("run"), fbGet("command_ack"), fbGet("files/pdf_meta")]);
     agent = a; status = norm(s); run = r; pdfMeta = meta;
-    if(pendingCmd && ack && ack.id === pendingCmd.id){ toast(ack.message || (ack.ok ? "Done" : "Not run")); pendingCmd = null; }
-    if(pendingCmd && Date.now() - pendingCmd.at > 40000){ toast("The report PC didn't respond — is it on?"); pendingCmd = null; }
+    if(pendingCmd && ack && ack.id === pendingCmd.id){ if(!pendingCmd.quiet) toast(ack.message || (ack.ok ? "Done" : "Not run")); pendingCmd = null; }
+    if(pendingCmd && Date.now() - pendingCmd.at > 40000){ if(!pendingCmd.quiet) toast("The report PC didn't respond — is it on?"); pendingCmd = null; }
     const busyUi = document.activeElement && /SELECT|INPUT/.test(document.activeElement.tagName) && document.activeElement.closest(".src");
     if(!busyUi) render(); else renderGen();
     autoDownload();
-    if(!autoChecked && agentOnline() && !status.checking && !(run && run.running) && !pendingCmd){
-      autoChecked = true; sendCmd({type:"check"});
+    const idle = agentOnline() && !status.checking && !(run && run.running) && !pendingCmd;
+    if(idle && (!autoChecked || Date.now() - lastCheckAt >= AUTO_CHECK_MS) && !busyUi){
+      const first = !autoChecked; autoChecked = true; lastCheckAt = Date.now();
+      // Re-check the report chosen on this page; if someone else switched the report PC to the
+      // other mode meanwhile, switch it back (switching also runs the check).
+      const drift = myMode && (status.mode !== myMode.mode || (myMode.mode === "monthly" && status.month !== myMode.month));
+      if(drift) sendCmd({type:"mode", mode: myMode.mode, month: myMode.month}, !first);
+      else sendCmd({type:"check"}, !first);
     }
   }catch(e){ toast(/401|403/.test(e.message) ? "No permission to read data" : "Cannot reach Firebase: " + e.message); }
   const waitingPdf = run && !run.running && run.returncode === 0 && runIsCurrent(run) && !pdfFresh()
